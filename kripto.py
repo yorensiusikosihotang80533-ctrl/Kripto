@@ -26,6 +26,7 @@ BIAYA_JUAL = 0.0032  # biaya jual
 TUNGGU_LILIN = 6     # rekam jejak: nunggu harga nyentuh area beli maksimal 6 lilin (24 jam)
 MAKS_LILIN = 30      # rekam jejak: posisi ditutup paksa setelah 30 lilin (5 hari)
 MIN_BERARTI = 30
+JARAK_LILIN = (6, 18, 42)   # hasil sinyal harian diukur setelah sekian lilin 4 jam (1, 3, 7 hari)
 GRAFIK_LILIN = 250
 # =============================================================
 
@@ -38,6 +39,8 @@ TEKS_UJI = {"lulus": "LULUS", "tipis": "LULUS TIPIS, kalah jauh dari beli-diamka
 BOBOT_UJI = {"lulus": 1.0, "tipis": 0.7, "gagal": 0.4}
 NAMA_STATUS = {"target": "🎯 Kena target", "stop": "🛑 Kena stop loss", "waktu": "⏱ Waktu habis"}
 SELESAI, TERBUKA = ("target", "stop", "waktu"), ("menunggu", "berjalan")
+RENTANG_SKOR = [(80, 101, "80 ke atas"), (70, 80, "70 sampai 79"), (60, 70, "60 sampai 69"),
+                (50, 60, "50 sampai 59"), (40, 50, "40 sampai 49"), (0, 40, "Di bawah 40")]
 BASIS = "https://indodax.com"
 KEPALA = {"User-Agent": "Mozilla/5.0"}
 FMT = "%Y-%m-%d %H:%M"
@@ -633,7 +636,87 @@ def baris_ringkas(nama, rek, batal):
             f"<td>{bagian('waktu')}</td><td><b>{pct(rata)}</b></td><td>{pct(btc)}</td>"
             f"<td><b>{pct(None if btc is None else rata - btc)}</b></td></tr>")
 
-def bikin_rekam(rekam):
+# ---------- SINYAL HARIAN ----------
+# Semua koin likuid dicatat sekali sehari ke docs/sinyal.json, tanpa aturan kunci. Tiap run di hari yang sama
+# menimpa catatan hari itu, jadi yang tersisa = lilin terakhir hari itu. Hasilnya diukur dengan cara sederhana:
+# beli di harga pembukaan lilin berikutnya, jual di penutupan N lilin kemudian, dipotong biaya.
+
+def catat_sinyal(sinyal_harian, hasil):
+    tgl = {d["df"].index[-1].strftime("%Y-%m-%d") for d in hasil}
+    sinyal_harian[:] = [x for x in sinyal_harian if x["tgl"] not in tgl]
+    for d in hasil:
+        if not d["likuid"]:
+            continue
+        waktu = d["df"].index[-1]
+        sinyal_harian.append({"tgl": waktu.strftime("%Y-%m-%d"), "waktu": waktu.strftime(FMT), "kode": d["kode"],
+                              "rekom": d["rekom"], "skor": int(round(d["skor"]))})
+    return sum(1 for x in sinyal_harian if x["tgl"] in tgl)
+
+def ukur_sinyal(x, df, btc):
+    """Isi hasil 1/3/7 hari yang datanya udah ada. Hasil yang udah keisi gak dihitung ulang."""
+    if df is None or all(f"h{n}" in x for n in JARAK_LILIN):
+        return
+    sesudah = df[df.index > pd.Timestamp(x["waktu"])]
+    if len(sesudah) == 0:
+        return
+    buka = float(sesudah["Open"].iloc[0])
+    if buka <= 0:
+        return
+    for n in JARAK_LILIN:
+        if f"h{n}" in x or len(sesudah) < n:
+            continue
+        x[f"h{n}"] = round(float(sesudah["Close"].iloc[n - 1]) / buka - 1 - BIAYA_BELI - BIAYA_JUAL, 5)
+        x[f"b{n}"] = None
+        if btc is not None:
+            a, z = btc["Close"].asof(pd.Timestamp(x["waktu"])), btc["Close"].asof(sesudah.index[n - 1])
+            if pd.notna(a) and pd.notna(z) and a > 0:
+                x[f"b{n}"] = round(float(z / a - 1), 5)
+
+def baris_sinyal(nama, xs):
+    """Satu baris tabel: jumlah koin-hari & koin unik, rata-rata hasil 1/3/7 hari, dan selisih ke Bitcoin."""
+    kunci = f"h{JARAK_LILIN[1]}"
+    sel = [f"<td>{e(nama)}</td>"]
+    ukur = [x for x in xs if kunci in x]
+    jumlah = len(ukur)
+    sel.append(f"<td>{jumlah if jumlah >= MIN_BERARTI else f'{jumlah} ⚠️'}</td><td>{len({x['kode'] for x in ukur})}</td>")
+    for n in JARAK_LILIN:
+        ada = [x[f"h{n}"] for x in xs if f"h{n}" in x]
+        sel.append(f"<td>{pct(float(np.mean(ada))) if ada else '-'}</td>")
+    naik = [x[kunci] > 0 for x in ukur]
+    sel.append(f"<td>{sum(naik) / len(naik) * 100:.0f}%</td>" if naik else "<td>-</td>")
+    beda = [x[kunci] - x[f"b{JARAK_LILIN[1]}"] for x in ukur if x.get(f"b{JARAK_LILIN[1]}") is not None]
+    sel.append(f"<td><b>{pct(float(np.mean(beda)))}</b></td>" if beda else "<td>-</td>")
+    return "<tr>" + "".join(sel) + "</tr>"
+
+def bagian_sinyal(sinyal_harian):
+    hari = [n * 4 // 24 for n in JARAK_LILIN]
+    b = ["<h2>Hasil N hari setelah sinyal (semua sinyal harian)</h2>",
+         "<p class='info'>Tiap hari semua koin likuid dicatat sekali (lilin terakhir hari itu), tanpa aturan kunci. "
+         f"Hasil = beli di pembukaan lilin berikutnya, jual di penutupan {', '.join(str(h) for h in hari)} hari kemudian, "
+         f"dipotong biaya {(BIAYA_BELI + BIAYA_JUAL) * 100:.2f}%. Koin-hari = jumlah sinyal yang udah lewat {hari[1]} hari. "
+         f"Satu koin bisa kecatat berkali-kali di hari berbeda, jadi lihat juga kolom koin unik. "
+         f"Selisih = hasil {hari[1]} hari dikurangi Bitcoin di periode yang sama.</p>",
+         f"<p class='info'>Yang dicari: urutan Layak beli &gt; Pantau &gt; Tunggu &gt; Hindari di kolom {hari[1]} hari dan Selisih. "
+         f"Tanda ⚠️ = belum sampai {MIN_BERARTI} koin-hari. Sinyal di hari-hari berdekatan saling nempel, jadi angkanya "
+         "lebih gampang kebetulan dari kelihatannya.</p>"]
+    if not sinyal_harian:
+        b.append("<p class='info'>Belum ada sinyal.</p>")
+        return "".join(b)
+    tgl = sorted({x["tgl"] for x in sinyal_harian})
+    b.append(f"<p class='info'>{len(sinyal_harian)} sinyal dari {len(tgl)} hari ({tgl[0]} sampai {tgl[-1]}).</p>")
+    kepala_tabel = ("<tr><th>{}</th><th>Koin-hari</th><th>Koin unik</th>" +
+                    "".join(f"<th>{h} hari</th>" for h in hari) +
+                    f"<th>Naik ({hari[1]} hari)</th><th>Selisih vs Bitcoin</th></tr>")
+    b.append("<div class='geser'><table>" + kepala_tabel.format("Rekomendasi"))
+    for nama in LABEL[:4]:
+        b.append(baris_sinyal(nama, [x for x in sinyal_harian if x["rekom"] == nama]))
+    b.append("</table></div><div class='geser'><table>" + kepala_tabel.format("Skor"))
+    for bawah, atas, nama in RENTANG_SKOR:
+        b.append(baris_sinyal(nama, [x for x in sinyal_harian if bawah <= x["skor"] < atas]))
+    b.append("</table></div>")
+    return "".join(b)
+
+def bikin_rekam(rekam, sinyal_harian=()):
     wib = datetime.now(timezone(timedelta(hours=7)))
     selesai = [r for r in rekam if r["status"] in SELESAI]
     batal = [r for r in rekam if r["status"] == "batal"]
@@ -648,12 +731,12 @@ def bikin_rekam(rekam):
          f"Hasil sudah dipotong biaya {(BIAYA_BELI + BIAYA_JUAL) * 100:.2f}%. Tanda ⚠️ = catatannya belum sampai {MIN_BERARTI}.</p>"]
     kepala_tabel = ("<tr><th>{}</th><th>Selesai</th><th>Batal</th><th>Kena target</th><th>Kena stop loss</th>"
                     "<th>Waktu habis</th><th>Rata-rata hasil</th><th>Bitcoin periode sama</th><th>Selisih</th></tr>")
-    b.append("<h2>Hasil per rekomendasi</h2><div class='geser'><table>" + kepala_tabel.format("Rekomendasi awal"))
+    b.append(bagian_sinyal(list(sinyal_harian)))
+    b.append("<h2>Hasil per rekomendasi (simulasi transaksi)</h2><div class='geser'><table>" + kepala_tabel.format("Rekomendasi awal"))
     for nama in LABEL[:4]:
         b.append(baris_ringkas(nama, [r for r in selesai if r["rekom"] == nama], sum(1 for r in batal if r["rekom"] == nama)))
     b.append("</table></div><h2>Hasil per rentang skor</h2><div class='geser'><table>" + kepala_tabel.format("Skor awal"))
-    for bawah, atas, nama in [(80, 101, "80 ke atas"), (70, 80, "70 sampai 79"), (60, 70, "60 sampai 69"),
-                              (50, 60, "50 sampai 59"), (40, 50, "40 sampai 49"), (0, 40, "Di bawah 40")]:
+    for bawah, atas, nama in RENTANG_SKOR:
         b.append(baris_ringkas(nama, [r for r in selesai if bawah <= r["skor"] < atas],
                                sum(1 for r in batal if bawah <= r["skor"] < atas)))
     b.append("</table></div><h2>Masih berjalan</h2>")
@@ -727,24 +810,58 @@ def utama():
                 rekam = json.load(fh)
         except Exception:
             rekam = []
-    terbuka = {r["kode"] for r in rekam if r["status"] in TERBUKA}
-    for d in hasil:
-        if d["kode"] in terbuka or not d["likuid"]:
-            continue
-        rekam.append({"kode": d["kode"], "waktu_sinyal": d["df"].index[-1].strftime(FMT), "rekom": d["rekom"],
-                      "skor": int(round(d["skor"])), "harga_sinyal": d["harga"],
-                      "masuk": d["masuk"] if d["demand"] else None,
-                      "stop": d["stop"], "target": d["target"], "status": "menunggu"})
+    sinyal_harian = []
+    if os.path.exists("docs/sinyal.json"):
+        try:
+            with open("docs/sinyal.json", encoding="utf-8") as fh:
+                sinyal_harian = json.load(fh)
+        except Exception:
+            sinyal_harian = []
+    jumlah_sinyal = catat_sinyal(sinyal_harian, hasil)
+
+    # perbarui catatan yang masih terbuka dulu, biar catatan yang barusan selesai gak ngunci sinyal baru
     for r in rekam:
         if r["status"] in TERBUKA and r["kode"] in lilin:
             perbarui(r, lilin[r["kode"]], btc)
 
+    # catat rekomendasi baru. Satu koin boleh punya beberapa catatan terbuka asal labelnya beda,
+    # jadi sinyal Pantau tetap kecatat walaupun koin itu masih punya catatan Hindari yang berjalan.
+    baru, diperbarui = 0, 0
+    for d in hasil:
+        if not d["likuid"]:
+            continue
+        waktu = d["df"].index[-1].strftime(FMT)
+        masuk = d["masuk"] if d["demand"] else None
+        lama = next((r for r in rekam if r["kode"] == d["kode"] and r["waktu_sinyal"] == waktu), None)
+        if lama is not None:
+            # workflow dijalanin ulang di lilin yang sama: pakai label dan rencana terbaru
+            if lama["status"] == "menunggu":
+                sebelum = (lama["rekom"], lama["skor"], lama.get("masuk"), lama["stop"], lama["target"])
+                lama.update({"rekom": d["rekom"], "skor": int(round(d["skor"])), "masuk": masuk,
+                             "stop": d["stop"], "target": d["target"]})
+                if sebelum != (lama["rekom"], lama["skor"], lama.get("masuk"), lama["stop"], lama["target"]):
+                    diperbarui += 1
+            continue
+        if any(r["kode"] == d["kode"] and r["rekom"] == d["rekom"] and r["status"] in TERBUKA for r in rekam):
+            continue
+        rekam.append({"kode": d["kode"], "waktu_sinyal": waktu, "rekom": d["rekom"],
+                      "skor": int(round(d["skor"])), "harga_sinyal": d["harga"], "masuk": masuk,
+                      "stop": d["stop"], "target": d["target"], "status": "menunggu"})
+        baru += 1
+
+    for x in sinyal_harian:
+        ukur_sinyal(x, lilin.get(x["kode"]), btc)
+
     with open("docs/index.html", "w", encoding="utf-8") as fh:
         fh.write(bikin_halaman(hasil, btc_sehat, dilewati, sepi, waktu_lilin))
     with open("docs/rekam.html", "w", encoding="utf-8") as fh:
-        fh.write(bikin_rekam(rekam))
+        fh.write(bikin_rekam(rekam, sinyal_harian))
     with open("docs/rekam.json", "w", encoding="utf-8") as fh:
         json.dump(rekam, fh, ensure_ascii=False)
-    print("Selesai:", len(hasil), "koin,", len(dilewati), "dilewati,", len(sepi), "terlalu sepi,", len(rekam), "catatan")
+    with open("docs/sinyal.json", "w", encoding="utf-8") as fh:
+        json.dump(sinyal_harian, fh, ensure_ascii=False, separators=(",", ":"))
+    print("Selesai:", len(hasil), "koin,", len(dilewati), "dilewati,", len(sepi), "terlalu sepi,", len(rekam), "catatan ·",
+          baru, "catatan baru,", diperbarui, "diperbarui (run ulang) ·", jumlah_sinyal, "sinyal hari ini,",
+          len(sinyal_harian), "sinyal total")
 
 utama()
